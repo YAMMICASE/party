@@ -3,14 +3,12 @@ package main
 import (
 	"embed"
 	"encoding/json"
-	"fmt"
 	"io/fs"
 	"log"
 	"math"
 	"math/rand"
 	"net/http"
 	"os"
-	"strings"
 	"sync"
 	"time"
 
@@ -21,10 +19,10 @@ import (
 var staticFiles embed.FS
 
 const (
-	PlayerRadius = 17.0  // радиус "ног" для коллизий (увеличен под масштаб 1.4)
-	Speed        = 230.0 // пикселей в секунду
-	TickRate     = 30    // обновлений в секунду
-	TopMargin    = 90.0  // отступ сверху с учётом увеличенной головы
+	PlayerRadius = 17.0
+	Speed        = 230.0
+	TickRate     = 30
+	TopMargin    = 90.0
 )
 
 // ---------- Локация ----------
@@ -44,8 +42,9 @@ type Circle struct {
 
 type Screen struct {
 	Rect
-	On       bool   `json:"on"`
-	VideoURL string `json:"videoUrl"`
+	On           bool   `json:"on"`
+	StreamerID   string `json:"streamerId"`
+	StreamerName string `json:"streamerName"`
 }
 
 type Layout struct {
@@ -59,12 +58,11 @@ type Layout struct {
 }
 
 func defaultLayout() Layout {
-	// Предметы увеличены в 1.4 раза, но ширина сцены, экрана и танцпола сохранена
 	return Layout{
 		W:          1600,
 		H:          1000,
 		Stage:      Rect{X: 480, Y: 100, W: 640, H: 308},
-		Screen:     Screen{Rect: Rect{X: 580, Y: 15, W: 440, H: 210}, On: false, VideoURL: ""},
+		Screen:     Screen{Rect: Rect{X: 580, Y: 15, W: 440, H: 210}, On: false},
 		Tree:       Circle{X: 1360, Y: 360, R: 84},
 		Table:      Rect{X: 50, Y: 400, W: 380, H: 150},
 		DanceFloor: Rect{X: 560, Y: 460, W: 480, H: 480},
@@ -120,8 +118,17 @@ type WelcomeMsg struct {
 }
 
 type StateMsg struct {
-	Type    string    `json:"type"`
-	Players []*Player `json:"players"`
+	Type         string    `json:"type"`
+	Players      []*Player `json:"players"`
+	StreamerID   string    `json:"streamerId"`
+	StreamerName string    `json:"streamerName"`
+}
+
+type ScreenStatusMsg struct {
+	Type         string `json:"type"`
+	Active       bool   `json:"active"`
+	StreamerID   string `json:"streamerId"`
+	StreamerName string `json:"streamerName"`
 }
 
 // ---------- Игра ----------
@@ -133,11 +140,13 @@ type Client struct {
 }
 
 type Game struct {
-	mu      sync.Mutex
-	clients map[*Client]bool
-	layout  Layout
-	rects   []Rect
-	guestN  int
+	mu           sync.Mutex
+	clients      map[*Client]bool
+	layout       Layout
+	rects        []Rect
+	guestN       int
+	streamerID   string
+	streamerName string
 }
 
 func NewGame() *Game {
@@ -226,6 +235,15 @@ func (g *Game) step(p *Player, dt float64, nowMs int64) {
 	}
 }
 
+func (g *Game) broadcast(msg []byte) {
+	for c := range g.clients {
+		select {
+		case c.send <- msg:
+		default:
+		}
+	}
+}
+
 func (g *Game) run() {
 	ticker := time.NewTicker(time.Second / TickRate)
 	last := time.Now()
@@ -243,13 +261,13 @@ func (g *Game) run() {
 			g.step(c.player, dt, nowMs)
 			players = append(players, c.player)
 		}
-		msg, _ := json.Marshal(StateMsg{Type: "state", Players: players})
-		for c := range g.clients {
-			select {
-			case c.send <- msg:
-			default:
-			}
-		}
+		msg, _ := json.Marshal(StateMsg{
+			Type:         "state",
+			Players:      players,
+			StreamerID:   g.streamerID,
+			StreamerName: g.streamerName,
+		})
+		g.broadcast(msg)
 		g.mu.Unlock()
 	}
 }
@@ -265,108 +283,9 @@ func (g *Game) handleWS(w http.ResponseWriter, r *http.Request) {
 	if err != nil {
 		return
 	}
-	c := &Client{conn: conn, send: make(chan []byte, 64)}
+	c := &Client{conn: conn, send: make(chan []byte, 128)}
 	go c.writePump()
 	g.readPump(c)
-}
-
-func (g *Game) readPump(c *Client) {
-	defer func() {
-		g.mu.Lock()
-		if g.clients[c] {
-			delete(g.clients, c)
-		}
-		close(c.send)
-		g.mu.Unlock()
-		c.conn.Close()
-	}()
-
-	c.conn.SetReadLimit(2048)
-	c.conn.SetReadDeadline(time.Now().Add(60 * time.Second))
-	c.conn.SetPongHandler(func(string) error {
-		c.conn.SetReadDeadline(time.Now().Add(60 * time.Second))
-		return nil
-	})
-
-	for {
-		_, data, err := c.conn.ReadMessage()
-		if err != nil {
-			return
-		}
-		c.conn.SetReadDeadline(time.Now().Add(60 * time.Second))
-
-		var m InMsg
-		if json.Unmarshal(data, &m) != nil {
-			continue
-		}
-
-		g.mu.Lock()
-		switch m.Type {
-		case "join":
-			if c.player == nil {
-				name := strings.TrimSpace(m.Name)
-				if rs := []rune(name); len(rs) > 16 {
-					name = string(rs[:16])
-				}
-				if name == "" {
-					g.guestN++
-					name = fmt.Sprintf("Гость %d", g.guestN)
-				}
-				x, y := g.spawnPoint()
-				c.player = &Player{
-					ID:    fmt.Sprintf("%x", rand.Int63()),
-					Name:  name,
-					Color: palette[rand.Intn(len(palette))],
-					X:     x, Y: y, Dir: 1,
-				}
-				g.clients[c] = true
-				w, _ := json.Marshal(WelcomeMsg{Type: "welcome", ID: c.player.ID, Layout: g.layout})
-				c.send <- w
-			}
-		case "input":
-			if c.player != nil {
-				c.player.input = m.Input
-			}
-		case "action":
-			if c.player != nil {
-				if d, ok := actionDur[m.Action]; ok {
-					if c.player.Action == m.Action {
-						c.player.Action = ""
-					} else {
-						c.player.Action = m.Action
-						c.player.ActionEnd = time.Now().Add(d).UnixMilli()
-					}
-				}
-			}
-		}
-		g.mu.Unlock()
-	}
-}
-
-func (c *Client) writePump() {
-	ping := time.NewTicker(30 * time.Second)
-	defer func() {
-		ping.Stop()
-		c.conn.Close()
-	}()
-	for {
-		select {
-		case msg, ok := <-c.send:
-			c.conn.SetWriteDeadline(time.Now().Add(5 * time.Second))
-			if !ok {
-				c.conn.WriteMessage(websocket.CloseMessage, nil)
-				return
-			}
-			if err := c.conn.WriteMessage(websocket.TextMessage, msg); err != nil {
-				return
-			}
-		case <-ping.C:
-			c.conn.SetWriteDeadline(time.Now().Add(5 * time.Second))
-			if err := c.conn.WriteMessage(websocket.PingMessage, nil); err != nil {
-				return
-			}
-		}
-	}
 }
 
 func main() {
