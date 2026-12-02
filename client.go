@@ -10,6 +10,13 @@ import (
 	"github.com/gorilla/websocket"
 )
 
+// humansLeft — вызывать под g.mu
+func (g *Game) checkRecordingStop(c *Client) {
+	if g.rec != nil && (c.observer || g.humans() == 0) {
+		g.finishRecording()
+	}
+}
+
 func (g *Game) readPump(c *Client) {
 	defer func() {
 		g.mu.Lock()
@@ -26,6 +33,8 @@ func (g *Game) readPump(c *Client) {
 			})
 			g.broadcast(statusMsg)
 		}
+		// Все вышли (или упал наблюдатель) — останавливаем запись
+		g.checkRecordingStop(c)
 		close(c.send)
 		g.mu.Unlock()
 		c.conn.Close()
@@ -72,7 +81,7 @@ func (g *Game) readPump(c *Client) {
 
 			g.mu.Lock()
 			for other := range g.clients {
-				if other != c && other.player != nil {
+				if other != c && (other.player != nil || other.observer) {
 					select {
 					case other.send <- packet:
 					default:
@@ -92,32 +101,52 @@ func (g *Game) readPump(c *Client) {
 		g.mu.Lock()
 		switch m.Type {
 		case "join":
-			if c.player == nil {
-				name := strings.TrimSpace(m.Name)
-				if rs := []rune(name); len(rs) > 16 {
-					name = string(rs[:16])
-				}
-				if name == "" {
-					g.guestN++
-					name = fmt.Sprintf("Гость %d", g.guestN)
-				}
-				x, y := g.spawnPoint()
-				c.player = &Player{
-					ID:    fmt.Sprintf("%x", rand.Int63()),
-					Name:  name,
-					Color: palette[rand.Intn(len(palette))],
-					X:     x, Y: y, Dir: 1,
-				}
-				g.clients[c] = true
-
-				currLayout := g.layout
-				currLayout.Screen.On = (g.streamerID != "")
-				currLayout.Screen.StreamerID = g.streamerID
-				currLayout.Screen.StreamerName = g.streamerName
-
-				w, _ := json.Marshal(WelcomeMsg{Type: "welcome", ID: c.player.ID, Layout: currLayout})
-				c.send <- w
+			if c.player != nil || c.observer {
+				break
 			}
+
+			// Служебный наблюдатель для записи: только с локального адреса
+			if m.Observer {
+				if !c.local {
+					break
+				}
+				c.observer = true
+				g.clients[c] = true
+				cur := g.layout
+				cur.Screen.On = g.streamerID != ""
+				cur.Screen.StreamerID = g.streamerID
+				cur.Screen.StreamerName = g.streamerName
+				w, _ := json.Marshal(WelcomeMsg{Type: "welcome", ID: "observer", Layout: cur})
+				c.send <- w
+				c.send <- g.recStatus()
+				break
+			}
+
+			name := strings.TrimSpace(m.Name)
+			if rs := []rune(name); len(rs) > 16 {
+				name = string(rs[:16])
+			}
+			if name == "" {
+				g.guestN++
+				name = fmt.Sprintf("Гость %d", g.guestN)
+			}
+			x, y := g.spawnPoint()
+			c.player = &Player{
+				ID:    fmt.Sprintf("%x", rand.Int63()),
+				Name:  name,
+				Color: palette[rand.Intn(len(palette))],
+				X:     x, Y: y, Dir: 1,
+			}
+			g.clients[c] = true
+
+			currLayout := g.layout
+			currLayout.Screen.On = (g.streamerID != "")
+			currLayout.Screen.StreamerID = g.streamerID
+			currLayout.Screen.StreamerName = g.streamerName
+
+			w, _ := json.Marshal(WelcomeMsg{Type: "welcome", ID: c.player.ID, Layout: currLayout})
+			c.send <- w
+			c.send <- g.recStatus()
 
 		case "input":
 			if c.player != nil {
@@ -161,6 +190,14 @@ func (g *Game) readPump(c *Client) {
 					Active: false,
 				})
 				g.broadcast(status)
+			}
+
+		case "rec_start":
+			g.startRecording(c)
+
+		case "rec_stop":
+			if c.player != nil {
+				g.finishRecording()
 			}
 		}
 		g.mu.Unlock()

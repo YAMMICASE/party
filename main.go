@@ -7,8 +7,10 @@ import (
 	"log"
 	"math"
 	"math/rand"
+	"net"
 	"net/http"
 	"os"
+	"path/filepath"
 	"sync"
 	"time"
 
@@ -24,6 +26,27 @@ const (
 	TickRate     = 30
 	TopMargin    = 90.0
 )
+
+var serverPort = "8080"
+
+// MediaDir — единая папка для всех сохраняемых файлов (записи и т. д.).
+// По умолчанию «mediastorage» в каталоге приложения, можно задать через MEDIA_DIR.
+var MediaDir = "mediastorage"
+
+func initMediaDir() {
+	if v := os.Getenv("MEDIA_DIR"); v != "" {
+		MediaDir = v
+	}
+	abs, err := filepath.Abs(MediaDir)
+	if err != nil {
+		log.Fatal(err)
+	}
+	MediaDir = abs
+	if err := os.MkdirAll(MediaDir, 0o755); err != nil {
+		log.Fatalf("не удалось создать папку %s: %v", MediaDir, err)
+	}
+	log.Printf("Медиа-хранилище: %s", MediaDir)
+}
 
 // ---------- Локация ----------
 
@@ -105,9 +128,10 @@ var palette = []string{
 // ---------- Сообщения ----------
 
 type InMsg struct {
-	Type   string `json:"type"`
-	Name   string `json:"name"`
-	Action string `json:"action"`
+	Type     string `json:"type"`
+	Name     string `json:"name"`
+	Action   string `json:"action"`
+	Observer bool   `json:"observer"`
 	Input
 }
 
@@ -134,9 +158,11 @@ type ScreenStatusMsg struct {
 // ---------- Игра ----------
 
 type Client struct {
-	conn   *websocket.Conn
-	send   chan []byte
-	player *Player
+	conn     *websocket.Conn
+	send     chan []byte
+	player   *Player
+	observer bool // служебный клиент-«оператор» записи
+	local    bool // соединение с этого же сервера (127.0.0.1)
 }
 
 type Game struct {
@@ -147,11 +173,14 @@ type Game struct {
 	guestN       int
 	streamerID   string
 	streamerName string
+
+	rec  *Recording            // активная запись
+	recs map[string]*Recording // записи, в которые ещё могут прийти куски
 }
 
 func NewGame() *Game {
 	l := defaultLayout()
-	g := &Game{clients: map[*Client]bool{}, layout: l}
+	g := &Game{clients: map[*Client]bool{}, layout: l, recs: map[string]*Recording{}}
 	g.rects = []Rect{
 		l.Table,
 		{X: l.Screen.X, Y: l.Screen.Y, W: l.Screen.W, H: l.Screen.H + 28},
@@ -278,28 +307,42 @@ var upgrader = websocket.Upgrader{
 	CheckOrigin: func(r *http.Request) bool { return true },
 }
 
+func isLoopback(r *http.Request) bool {
+	host, _, err := net.SplitHostPort(r.RemoteAddr)
+	if err != nil {
+		return false
+	}
+	ip := net.ParseIP(host)
+	return ip != nil && ip.IsLoopback()
+}
+
 func (g *Game) handleWS(w http.ResponseWriter, r *http.Request) {
 	conn, err := upgrader.Upgrade(w, r, nil)
 	if err != nil {
 		return
 	}
-	c := &Client{conn: conn, send: make(chan []byte, 128)}
+	c := &Client{conn: conn, send: make(chan []byte, 256), local: isLoopback(r)}
 	go c.writePump()
 	g.readPump(c)
 }
 
 func main() {
+	initMediaDir()
+
 	game := NewGame()
 	go game.run()
 
 	sub, _ := fs.Sub(staticFiles, "static")
 	http.Handle("/", http.FileServer(http.FS(sub)))
 	http.HandleFunc("/ws", game.handleWS)
+	http.HandleFunc("/api/rec/chunk", game.handleRecChunk)
+	http.HandleFunc("/api/rec/done", game.handleRecDone)
+	http.HandleFunc("/api/rec/list", game.handleRecList)
+	http.HandleFunc("/api/rec/download", game.handleRecDownload)
 
-	port := os.Getenv("PORT")
-	if port == "" {
-		port = "8080"
+	if p := os.Getenv("PORT"); p != "" {
+		serverPort = p
 	}
-	log.Printf("Корпоратив запущен: http://localhost:%s", port)
-	log.Fatal(http.ListenAndServe(":"+port, nil))
+	log.Printf("Корпоратив запущен: http://localhost:%s", serverPort)
+	log.Fatal(http.ListenAndServe(":"+serverPort, nil))
 }

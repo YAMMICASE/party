@@ -5,6 +5,12 @@ let layout = null, myId = null, ws = null, online = 0, dpr = 1;
 let currentScale = 1, currentOx = 0, currentOy = 0;
 const players = new Map();
 
+// Режим наблюдателя (headless-браузер на сервере, пишет видео)
+const qs = new URLSearchParams(location.search);
+const OBSERVER = qs.get('observer') === '1';
+const REC_ID = qs.get('rec');
+if (OBSERVER) document.body.classList.add('observer');
+
 // Состояние трансляции экрана
 let streamerId = "";
 let streamerName = "";
@@ -86,7 +92,7 @@ async function startTalking() {
       const step = inSampleRate / targetSampleRate;
       const outLength = Math.floor(inputData.length / step);
 
-      // Корректная упаковка: [Tag (1 байт)] + [Сырой PCM16 (outLength * 2 байт)]
+      // Упаковка: [Tag (1 байт)] + [Сырой PCM16 (outLength * 2 байт)]
       const pcm16 = new Int16Array(outLength);
       for (let i = 0; i < outLength; i++) {
         const s = Math.max(-1, Math.min(1, inputData[Math.floor(i * step)]));
@@ -138,7 +144,6 @@ function playRemotePCM(senderId, rawBytes) {
   ensureAudioCtx();
   if (!rawBytes || rawBytes.byteLength < 2) return;
 
-  // Безопасное чтение Int16Array независимо от смещения буфера
   const numSamples = Math.floor(rawBytes.byteLength / 2);
   const dataView = new DataView(rawBytes.buffer, rawBytes.byteOffset, numSamples * 2);
 
@@ -147,12 +152,13 @@ function playRemotePCM(senderId, rawBytes) {
   const channelData = audioBuffer.getChannelData(0);
 
   for (let i = 0; i < numSamples; i++) {
-    channelData[i] = dataView.getInt16(i * 2, true) / 32768.0; // little-endian
+    channelData[i] = dataView.getInt16(i * 2, true) / 32768.0;
   }
 
   const src = audioCtx.createBufferSource();
   src.buffer = audioBuffer;
   src.connect(audioCtx.destination);
+  if (recDest) src.connect(recDest); // звук уходит в запись
 
   let state = remoteAudioPlayers.get(senderId);
   if (!state) {
@@ -231,24 +237,151 @@ function stopCameraStream() {
   send({ type: 'stop_screen' });
 }
 
+/* ---------- Серверная запись ---------- */
+let recDest = null, obsRecorder = null, recActive = false, recEndsAt = 0;
+
+// Работает только в браузере-наблюдателе на сервере
+async function startObserverRecording() {
+  ensureAudioCtx();
+  try { await audioCtx.resume(); } catch (e) {}
+
+  recDest = audioCtx.createMediaStreamDestination();
+
+  // Постоянный беззвучный источник: дорожка всегда выдаёт сэмплы, даже если никто не говорит
+  const osc = audioCtx.createOscillator();
+  const mute = audioCtx.createGain();
+  mute.gain.value = 0.0001;
+  osc.connect(mute); mute.connect(recDest);
+  osc.start();
+
+  // Если контекст всё равно не запустился, пишем только видео
+  const audioOk = audioCtx.state === 'running';
+  const tracks = [...cv.captureStream(25).getVideoTracks()];
+  if (audioOk) tracks.push(...recDest.stream.getAudioTracks());
+  const stream = new MediaStream(tracks);
+
+  const mime = audioOk && MediaRecorder.isTypeSupported('video/webm;codecs=vp8,opus')
+    ? 'video/webm;codecs=vp8,opus'
+    : (MediaRecorder.isTypeSupported('video/webm;codecs=vp8') ? 'video/webm;codecs=vp8' : 'video/webm');
+
+  obsRecorder = new MediaRecorder(stream, { mimeType: mime, videoBitsPerSecond: 2000000 });
+
+  let chain = Promise.resolve();
+  obsRecorder.ondataavailable = e => {
+    if (!e.data || !e.data.size) return;
+    chain = chain
+      .then(() => fetch('/api/rec/chunk?id=' + REC_ID, { method: 'POST', body: e.data }))
+      .catch(() => {});
+  };
+  obsRecorder.onstop = () => {
+    chain.then(() => fetch('/api/rec/done?id=' + REC_ID, { method: 'POST' }));
+  };
+  obsRecorder.start(1000);
+}
+
+document.getElementById('recBtn').onclick = (e) => {
+  send({ type: recActive ? 'rec_stop' : 'rec_start' });
+  e.currentTarget.blur();
+};
+
+function fmtLeft(ms) {
+  const s = Math.max(0, Math.round(ms / 1000));
+  return Math.floor(s / 60) + ':' + String(s % 60).padStart(2, '0');
+}
+
+function renderRecInfo() {
+  const info = document.getElementById('recInfo');
+  info.textContent = recActive ? '🔴 Запись · осталось ' + fmtLeft(recEndsAt - Date.now()) : '';
+}
+setInterval(renderRecInfo, 500);
+
+function onRecStatus(m) {
+  if (OBSERVER) {
+    if (!m.active && obsRecorder && obsRecorder.state !== 'inactive') {
+      obsRecorder.requestData(); // сбросить накопленный буфер
+      obsRecorder.stop();
+    }
+    return;
+  }
+  const wasActive = recActive;
+  recActive = m.active;
+  recEndsAt = m.endsAt || 0;
+  const btn = document.getElementById('recBtn');
+  btn.classList.toggle('on', m.active);
+  btn.textContent = m.active ? '⏹ Остановить' : '⏺ Записать';
+  renderRecInfo();
+  // Запись закончилась — обновим список, если он открыт
+  if (wasActive && !m.active && !document.getElementById('recPanel').hidden) {
+    setTimeout(loadRecList, 5000);
+  }
+}
+
+/* ---------- Список записей ---------- */
+const recPanel = document.getElementById('recPanel');
+
+function fmtSize(b) {
+  return b > 1048576 ? (b / 1048576).toFixed(1) + ' МБ' : Math.max(1, Math.round(b / 1024)) + ' КБ';
+}
+
+async function loadRecList() {
+  const box = document.getElementById('recList');
+  try {
+    const items = await (await fetch('/api/rec/list')).json();
+    if (!items.length) { box.textContent = 'Записей пока нет'; return; }
+    box.innerHTML = '';
+    let lastDay = '';
+    for (const it of items) { // сервер уже отсортировал: новые сверху
+      const d = new Date(it.time);
+      const day = d.toLocaleDateString('ru-RU', { day: 'numeric', month: 'long', year: 'numeric' });
+      if (day !== lastDay) {
+        lastDay = day;
+        const h = document.createElement('div');
+        h.className = 'day';
+        h.textContent = day;
+        box.appendChild(h);
+      }
+      const row = document.createElement('div');
+      row.className = 'item';
+      const info = document.createElement('div');
+      const time = d.toLocaleTimeString('ru-RU', { hour: '2-digit', minute: '2-digit' });
+      info.innerHTML = '<b>' + time + '</b> <small>' + fmtSize(it.size) + '</small>';
+      const a = document.createElement('a');
+      a.textContent = 'Скачать';
+      a.href = '/api/rec/download?name=' + encodeURIComponent(it.name);
+      a.download = it.name;
+      row.append(info, a);
+      box.appendChild(row);
+    }
+  } catch (e) {
+    box.textContent = 'Не удалось загрузить список';
+  }
+}
+
+document.getElementById('filesBtn').onclick = (e) => {
+  recPanel.hidden = !recPanel.hidden;
+  if (!recPanel.hidden) loadRecList();
+  e.currentTarget.blur();
+};
+document.getElementById('recClose').onclick = () => { recPanel.hidden = true; };
+
 /* ---------- Вход и WebSocket ---------- */
 const nameInput = document.getElementById('name');
 nameInput.value = localStorage.getItem('partyName') || '';
-nameInput.focus();
+if (!OBSERVER) nameInput.focus();
 document.getElementById('go').onclick = join;
 nameInput.addEventListener('keydown', e => { if (e.key === 'Enter') join(); });
 
 function join(){
   ensureAudioCtx();
   const name = nameInput.value.trim();
-  localStorage.setItem('partyName', name);
+  if (!OBSERVER) localStorage.setItem('partyName', name);
   nameInput.blur();
   document.getElementById('err').textContent = '';
-  
+
   ws = new WebSocket((location.protocol === 'https:' ? 'wss://' : 'ws://') + location.host + '/ws');
   ws.binaryType = 'arraybuffer';
 
-  ws.onopen = () => ws.send(JSON.stringify({type:'join', name}));
+  ws.onopen = () => ws.send(JSON.stringify({type:'join', name, observer: OBSERVER}));
 
   ws.onmessage = e => {
     // 1) Бинарные пакеты
@@ -281,12 +414,13 @@ function join(){
 
     // 2) Текстовые JSON-пакеты
     const m = JSON.parse(e.data);
-    if (m.type === 'welcome'){
+    if (m.type === 'welcome') {
       myId = m.id;
       layout = m.layout;
       streamerId = m.layout.screen.streamerId || "";
       streamerName = m.layout.screen.streamerName || "";
       document.getElementById('join').style.display = 'none';
+      if (OBSERVER) startObserverRecording();
     } else if (m.type === 'state') {
       applyState(m);
       streamerId = m.streamerId || "";
@@ -301,6 +435,10 @@ function join(){
         hasRemoteFrame = false;
         if (isStreamingCamera) stopCameraStream();
       }
+    } else if (m.type === 'rec_status') {
+      onRecStatus(m);
+    } else if (m.type === 'rec_error') {
+      alert(m.text);
     }
   };
 
@@ -308,46 +446,68 @@ function join(){
     stopTalking();
     stopCameraStream();
     updateMicUI();
+    if (OBSERVER) return;
     document.getElementById('join').style.display = 'flex';
     document.getElementById('err').textContent = 'Соединение потеряно. Нажми «Войти» ещё раз.';
   };
 }
 
-function hash(s){ let h = 0; for (const c of s) h = (h * 31 + c.charCodeAt(0)) | 0; return (Math.abs(h) % 1000) / 100; }
+function hash(s) {
+  let h = 0;
+  for (const c of s) h = (h * 31 + c.charCodeAt(0)) | 0;
+  return (Math.abs(h) % 1000) / 100;
+}
 
-function applyState(m){
+function applyState(m) {
   online = m.players.length;
   const seen = new Set();
-  for (const s of m.players){
+  for (const s of m.players) {
     seen.add(s.id);
     const p = players.get(s.id);
-    if (!p) players.set(s.id, {...s, rx:s.x, ry:s.y, seed:hash(s.id)});
+    if (!p) players.set(s.id, { ...s, rx: s.x, ry: s.y, seed: hash(s.id) });
     else Object.assign(p, s);
   }
-  for (const id of [...players.keys()]) if (!seen.has(id)) {
-    players.delete(id);
-    remoteAudioPlayers.delete(id);
+  for (const id of [...players.keys()]) {
+    if (!seen.has(id)) {
+      players.delete(id);
+      remoteAudioPlayers.delete(id);
+    }
   }
 }
 
 /* ---------- Управление и Клик по кнопке экрана ---------- */
-const keys = {up:false, down:false, left:false, right:false};
-const keyMap = {ArrowUp:'up', ArrowDown:'down', ArrowLeft:'left', ArrowRight:'right',
-                KeyW:'up', KeyS:'down', KeyA:'left', KeyD:'right'};
-function send(o){ if (ws && ws.readyState === 1) ws.send(JSON.stringify(o)); }
-function sendInput(){ send({type:'input', ...keys}); }
-function act(a){ send({type:'action', action:a}); }
+const keys = { up: false, down: false, left: false, right: false };
+const keyMap = {
+  ArrowUp: 'up', ArrowDown: 'down', ArrowLeft: 'left', ArrowRight: 'right',
+  KeyW: 'up', KeyS: 'down', KeyA: 'left', KeyD: 'right'
+};
+
+function send(o) {
+  if (ws && ws.readyState === 1) ws.send(JSON.stringify(o));
+}
+function sendInput() {
+  send({ type: 'input', ...keys });
+}
+function act(a) {
+  send({ type: 'action', action: a });
+}
 
 addEventListener('keydown', e => {
-  if (!myId || document.activeElement === nameInput) return;
-  // Одиночное нажатие Space переключает микрофон
+  if (!myId || OBSERVER || document.activeElement === nameInput) return;
   if (e.code === 'Space') {
     e.preventDefault();
     if (!e.repeat) toggleTalking();
     return;
   }
   const k = keyMap[e.code];
-  if (k){ e.preventDefault(); if (!keys[k]){ keys[k] = true; sendInput(); } return; }
+  if (k) {
+    e.preventDefault();
+    if (!keys[k]) {
+      keys[k] = true;
+      sendInput();
+    }
+    return;
+  }
   if (e.repeat) return;
   if (e.code === 'Digit1') act('dance');
   if (e.code === 'Digit2') act('sparkler');
@@ -356,7 +516,10 @@ addEventListener('keydown', e => {
 
 addEventListener('keyup', e => {
   const k = keyMap[e.code];
-  if (k && keys[k]){ keys[k] = false; sendInput(); }
+  if (k && keys[k]) {
+    keys[k] = false;
+    sendInput();
+  }
 });
 
 addEventListener('blur', () => {
@@ -365,7 +528,7 @@ addEventListener('blur', () => {
 });
 
 function getScreenBtnRect() {
-  if (!layout) return {x:0, y:0, w:0, h:0};
+  if (!layout) return { x: 0, y: 0, w: 0, h: 0 };
   const s = layout.screen;
   const btnW = 160, btnH = 32;
   return {
@@ -394,7 +557,7 @@ cv.addEventListener('mousemove', e => {
 });
 
 cv.addEventListener('click', e => {
-  if (!layout || !myId) return;
+  if (!layout || !myId || OBSERVER) return;
   const { worldX, worldY } = getCanvasCoords(e);
   const b = getScreenBtnRect();
   if (worldX >= b.x && worldX <= b.x + b.w && worldY >= b.y && worldY <= b.y + b.h) {
@@ -403,38 +566,84 @@ cv.addEventListener('click', e => {
 });
 
 /* ---------- Отрисовка декораций ---------- */
-function rr(x,y,w,h,r){ ctx.beginPath(); ctx.moveTo(x+r,y); ctx.arcTo(x+w,y,x+w,y+h,r); ctx.arcTo(x+w,y+h,x,y+h,r); ctx.arcTo(x,y+h,x,y,r); ctx.arcTo(x,y,x+w,y,r); ctx.closePath(); }
-function ell(x,y,rx,ry){ ctx.beginPath(); ctx.ellipse(x,y,rx,ry,0,0,Math.PI*2); }
-function circ(x,y,r){ ctx.beginPath(); ctx.arc(x,y,r,0,Math.PI*2); }
-function line(x1,y1,x2,y2){ ctx.beginPath(); ctx.moveTo(x1,y1); ctx.lineTo(x2,y2); ctx.stroke(); }
-function star(x,y,r,c){
+function rr(x, y, w, h, r) {
   ctx.beginPath();
-  for (let i=0;i<10;i++){ const a = -Math.PI/2 + i*Math.PI/5, rad = i%2 ? r*0.45 : r; ctx.lineTo(x+Math.cos(a)*rad, y+Math.sin(a)*rad); }
-  ctx.closePath(); ctx.fillStyle = c; ctx.fill(); ctx.strokeStyle = INK; ctx.lineWidth = 2; ctx.stroke();
+  ctx.moveTo(x + r, y);
+  ctx.arcTo(x + w, y, x + w, y + h, r);
+  ctx.arcTo(x + w, y + h, x, y + h, r);
+  ctx.arcTo(x, y + h, x, y, r);
+  ctx.arcTo(x, y, x + w, y, r);
+  ctx.closePath();
 }
-
-function drawStage(r, t){
-  ctx.fillStyle = 'rgba(0,0,0,.12)'; rr(r.x+6, r.y+12, r.w, r.h+16, 22); ctx.fill();
-  ctx.fillStyle = '#b89f80'; rr(r.x, r.y+20, r.w, r.h, 22); ctx.fill();
-  ctx.strokeStyle = INK; ctx.lineWidth = 3; ctx.stroke();
-  ctx.fillStyle = '#dcc9ae'; rr(r.x, r.y, r.w, r.h, 22); ctx.fill(); ctx.stroke();
-  for (const [fx, ph] of [[0.3,0],[0.7,1.7]]){
-    const cx = r.x + r.w*fx + Math.sin(t/1200+ph)*90, cy = r.y + r.h*0.62;
-    const g = ctx.createRadialGradient(cx,cy,0,cx,cy,100);
-    g.addColorStop(0,'rgba(255,240,180,.6)'); g.addColorStop(1,'rgba(255,240,180,0)');
-    ctx.fillStyle = g; circ(cx,cy,100); ctx.fill();
+function ell(x, y, rx, ry) {
+  ctx.beginPath();
+  ctx.ellipse(x, y, rx, ry, 0, 0, Math.PI * 2);
+}
+function circ(x, y, r) {
+  ctx.beginPath();
+  ctx.arc(x, y, r, 0, Math.PI * 2);
+}
+function line(x1, y1, x2, y2) {
+  ctx.beginPath();
+  ctx.moveTo(x1, y1);
+  ctx.lineTo(x2, y2);
+  ctx.stroke();
+}
+function star(x, y, r, c) {
+  ctx.beginPath();
+  for (let i = 0; i < 10; i++) {
+    const a = -Math.PI / 2 + i * Math.PI / 5;
+    const rad = i % 2 ? r * 0.45 : r;
+    ctx.lineTo(x + Math.cos(a) * rad, y + Math.sin(a) * rad);
   }
-  ctx.fillStyle = 'rgba(0,0,0,.35)'; ctx.font = '700 13px system-ui'; ctx.textAlign = 'center';
-  ctx.fillText('С Ц Е Н А', r.x + r.w/2, r.y + r.h + 14);
+  ctx.closePath();
+  ctx.fillStyle = c;
+  ctx.fill();
+  ctx.strokeStyle = INK;
+  ctx.lineWidth = 2;
+  ctx.stroke();
 }
 
-function drawScreen(s, t){
-  ctx.strokeStyle = INK; ctx.lineWidth = 3.5;
-  line(s.x+36, s.y+s.h, s.x+36, s.y+s.h+24);
-  line(s.x+s.w-36, s.y+s.h, s.x+s.w-36, s.y+s.h+24);
-  ctx.fillStyle = '#2b2b30'; rr(s.x, s.y, s.w, s.h, 10); ctx.fill();
+function drawStage(r, t) {
+  ctx.fillStyle = 'rgba(0,0,0,.12)';
+  rr(r.x + 6, r.y + 12, r.w, r.h + 16, 22);
+  ctx.fill();
+  ctx.fillStyle = '#b89f80';
+  rr(r.x, r.y + 20, r.w, r.h, 22);
+  ctx.fill();
+  ctx.strokeStyle = INK;
+  ctx.lineWidth = 3;
+  ctx.stroke();
+  ctx.fillStyle = '#dcc9ae';
+  rr(r.x, r.y, r.w, r.h, 22);
+  ctx.fill();
+  ctx.stroke();
+  for (const [fx, ph] of [[0.3, 0], [0.7, 1.7]]) {
+    const cx = r.x + r.w * fx + Math.sin(t / 1200 + ph) * 90;
+    const cy = r.y + r.h * 0.62;
+    const g = ctx.createRadialGradient(cx, cy, 0, cx, cy, 100);
+    g.addColorStop(0, 'rgba(255,240,180,.6)');
+    g.addColorStop(1, 'rgba(255,240,180,0)');
+    ctx.fillStyle = g;
+    circ(cx, cy, 100);
+    ctx.fill();
+  }
+  ctx.fillStyle = 'rgba(0,0,0,.35)';
+  ctx.font = '700 13px system-ui';
+  ctx.textAlign = 'center';
+  ctx.fillText('С Ц Е Н А', r.x + r.w / 2, r.y + r.h + 14);
+}
 
-  const ix = s.x+10, iy = s.y+10, iw = s.w-20, ih = s.h-20;
+function drawScreen(s, t) {
+  ctx.strokeStyle = INK;
+  ctx.lineWidth = 3.5;
+  line(s.x + 36, s.y + s.h, s.x + 36, s.y + s.h + 24);
+  line(s.x + s.w - 36, s.y + s.h, s.x + s.w - 36, s.y + s.h + 24);
+  ctx.fillStyle = '#2b2b30';
+  rr(s.x, s.y, s.w, s.h, 10);
+  ctx.fill();
+
+  const ix = s.x + 10, iy = s.y + 10, iw = s.w - 20, ih = s.h - 20;
   ctx.save();
   rr(ix, iy, iw, ih, 6);
   ctx.clip();
@@ -451,22 +660,31 @@ function drawScreen(s, t){
   } else if (hasStream && hasRemoteFrame) {
     ctx.drawImage(remoteImg, ix, iy, iw, ih);
   } else {
-    ctx.fillStyle = '#141417'; ctx.fillRect(ix, iy, iw, ih);
+    ctx.fillStyle = '#141417';
+    ctx.fillRect(ix, iy, iw, ih);
     ctx.fillStyle = 'rgba(255,255,255,.05)';
-    ctx.beginPath(); ctx.moveTo(ix,iy); ctx.lineTo(ix+iw*0.35,iy); ctx.lineTo(ix+iw*0.15,iy+ih); ctx.lineTo(ix,iy+ih); ctx.fill();
-    ctx.fillStyle = '#5a5a62'; ctx.font = '16px system-ui'; ctx.textAlign = 'center';
-    ctx.fillText(hasStream ? 'подключение камеры…' : 'экран свободен', s.x + s.w/2, s.y + s.h/2 - 14);
+    ctx.beginPath();
+    ctx.moveTo(ix, iy);
+    ctx.lineTo(ix + iw * 0.35, iy);
+    ctx.lineTo(ix + iw * 0.15, iy + ih);
+    ctx.lineTo(ix, iy + ih);
+    ctx.fill();
+    ctx.fillStyle = '#5a5a62';
+    ctx.font = '16px system-ui';
+    ctx.textAlign = 'center';
+    ctx.fillText(hasStream ? 'подключение камеры…' : 'экран свободен', s.x + s.w / 2, s.y + s.h / 2 - 14);
   }
 
   // Бейдж ведущего на экране
   if (hasStream) {
+    ctx.font = '600 12px system-ui';
     ctx.fillStyle = 'rgba(0,0,0,0.6)';
     rr(ix + 10, iy + 10, ctx.measureText("Ведущий: " + streamerName).width + 24, 24, 6);
     ctx.fill();
     ctx.fillStyle = '#2ec4b6';
-    circ(ix + 20, iy + 22, 4); ctx.fill();
+    circ(ix + 20, iy + 22, 4);
+    ctx.fill();
     ctx.fillStyle = '#ffffff';
-    ctx.font = '600 12px system-ui';
     ctx.textAlign = 'left';
     ctx.fillText("Ведущий: " + streamerName, ix + 28, iy + 26);
   }
@@ -485,8 +703,11 @@ function drawScreen(s, t){
   }
 
   ctx.fillStyle = btnColor;
-  rr(b.x, b.y, b.w, b.h, 8); ctx.fill();
-  ctx.strokeStyle = INK; ctx.lineWidth = 2; ctx.stroke();
+  rr(b.x, b.y, b.w, b.h, 8);
+  ctx.fill();
+  ctx.strokeStyle = INK;
+  ctx.lineWidth = 2;
+  ctx.stroke();
   ctx.fillStyle = '#ffffff';
   ctx.font = 'bold 12px system-ui';
   ctx.textAlign = 'center';
@@ -494,87 +715,188 @@ function drawScreen(s, t){
 
   ctx.restore();
 
-  ctx.fillStyle = hasStream ? '#2ec4b6' : `rgba(255,60,60,${0.45 + 0.4*Math.sin(t/400)})`;
-  circ(s.x+s.w-22, s.y+s.h-20, 4); ctx.fill();
+  ctx.fillStyle = hasStream ? '#2ec4b6' : `rgba(255,60,60,${0.45 + 0.4 * Math.sin(t / 400)})`;
+  circ(s.x + s.w - 22, s.y + s.h - 20, 4);
+  ctx.fill();
 }
 
-function drawDanceFloor(r, t){
-  const n = 60, cols = Math.round(r.w/n), rows = Math.round(r.h/n);
-  const pal = ['#ff8fab','#ffd166','#8ecae6','#b5e48c','#cdb4db'];
-  const beat = Math.floor(t/500);
-  ctx.fillStyle = 'rgba(0,0,0,.12)'; rr(r.x+6, r.y+8, r.w, r.h, 12); ctx.fill();
-  ctx.fillStyle = '#3a3346'; rr(r.x, r.y, r.w, r.h, 10); ctx.fill();
-  for (let i=0;i<cols;i++) for (let j=0;j<rows;j++){
-    ctx.fillStyle = pal[(i*3 + j*7 + beat) % pal.length];
-    ctx.globalAlpha = ((i + j + beat) % 3 === 0) ? 0.95 : 0.5;
-    ctx.fillRect(r.x + i*n + 2, r.y + j*n + 2, n-4, n-4);
+function drawDanceFloor(r, t) {
+  const n = 60, cols = Math.round(r.w / n), rows = Math.round(r.h / n);
+  const pal = ['#ff8fab', '#ffd166', '#8ecae6', '#b5e48c', '#cdb4db'];
+  const beat = Math.floor(t / 500);
+  ctx.fillStyle = 'rgba(0,0,0,.12)';
+  rr(r.x + 6, r.y + 8, r.w, r.h, 12);
+  ctx.fill();
+  ctx.fillStyle = '#3a3346';
+  rr(r.x, r.y, r.w, r.h, 10);
+  ctx.fill();
+  for (let i = 0; i < cols; i++) {
+    for (let j = 0; j < rows; j++) {
+      ctx.fillStyle = pal[(i * 3 + j * 7 + beat) % pal.length];
+      ctx.globalAlpha = ((i + j + beat) % 3 === 0) ? 0.95 : 0.5;
+      ctx.fillRect(r.x + i * n + 2, r.y + j * n + 2, n - 4, n - 4);
+    }
   }
   ctx.globalAlpha = 1;
-  ctx.strokeStyle = INK; ctx.lineWidth = 3; rr(r.x, r.y, r.w, r.h, 10); ctx.stroke();
-  ctx.fillStyle = 'rgba(0,0,0,.3)'; ctx.font = '700 13px system-ui'; ctx.textAlign = 'center';
-  ctx.fillText('Т А Н Ц П О Л', r.x + r.w/2, r.y + r.h + 22);
-}
-
-function gift(x, y, s, c){
-  ctx.fillStyle = c; ctx.fillRect(x, y-s, s, s);
-  ctx.strokeStyle = INK; ctx.lineWidth = 2.5; ctx.strokeRect(x, y-s, s, s);
-  ctx.strokeStyle = '#ffd166'; ctx.lineWidth = 3.5;
-  line(x+s/2, y-s, x+s/2, y); line(x, y-s/2, x+s, y-s/2);
-}
-
-const LIGHTS = [[-56,-48],[-11,-56],[36,-48],[73,-42],[-42,-115],[3,-129],[42,-118],[-25,-174],[22,-179],[0,-207]];
-function drawTree(tr, t){
-  const x = tr.x, y = tr.y;
-  ctx.fillStyle = 'rgba(0,0,0,.15)'; ell(x, y, 92, 20); ctx.fill();
-  ctx.fillStyle = '#8a5a3b'; ctx.fillRect(x-11, y-39, 22, 36);
-  ctx.strokeStyle = INK; ctx.lineWidth = 3; ctx.strokeRect(x-11, y-39, 22, 36);
-  for (const [by, hw, h] of [[y-31,101,115],[y-98,81,98],[y-157,62,87]]){
-    ctx.beginPath(); ctx.moveTo(x-hw, by); ctx.lineTo(x+hw, by); ctx.lineTo(x, by-h); ctx.closePath();
-    ctx.fillStyle = '#3f9a62'; ctx.fill(); ctx.strokeStyle = INK; ctx.lineWidth = 3; ctx.stroke();
-  }
-  const cols = ['#ff4d6d','#ffd166','#4cc9f0','#ffffff'];
-  LIGHTS.forEach(([dx,dy], i) => {
-    const on = ((i + Math.floor(t/400)) % 3) !== 0;
-    ctx.fillStyle = on ? cols[i%4] : 'rgba(255,255,255,.25)';
-    circ(x+dx, y+dy, 5.5); ctx.fill();
-  });
-  star(x, y-246, 18, '#ffd166');
-  gift(x-84, y+3, 31, '#e8604c');
-  gift(x+56, y+8, 25, '#5aa9e6');
-}
-
-function drawTable(r){
-  const topH = r.h - 30, cy = r.y + topH/2;
-  ctx.fillStyle = 'rgba(0,0,0,.15)'; ell(r.x + r.w/2, r.y + r.h + 3, r.w/2 + 16, 16); ctx.fill();
-  ctx.strokeStyle = INK; ctx.lineWidth = 4;
-  line(r.x+22, r.y+topH, r.x+22, r.y+r.h); line(r.x+r.w-22, r.y+topH, r.x+r.w-22, r.y+r.h);
+  ctx.strokeStyle = INK;
   ctx.lineWidth = 3;
-  ctx.fillStyle = '#fffaf3'; rr(r.x-5, r.y, r.w+10, topH, 10); ctx.fill(); ctx.stroke();
-  ctx.fillStyle = '#e8604c'; rr(r.x-5, r.y+topH-8, r.w+10, 22, 5); ctx.fill(); ctx.stroke();
+  rr(r.x, r.y, r.w, r.h, 10);
+  ctx.stroke();
+  ctx.fillStyle = 'rgba(0,0,0,.3)';
+  ctx.font = '700 13px system-ui';
+  ctx.textAlign = 'center';
+  ctx.fillText('Т А Н Ц П О Л', r.x + r.w / 2, r.y + r.h + 22);
+}
+
+function gift(x, y, s, c) {
+  ctx.fillStyle = c;
+  ctx.fillRect(x, y - s, s, s);
+  ctx.strokeStyle = INK;
+  ctx.lineWidth = 2.5;
+  ctx.strokeRect(x, y - s, s, s);
+  ctx.strokeStyle = '#ffd166';
+  ctx.lineWidth = 3.5;
+  line(x + s / 2, y - s, x + s / 2, y);
+  line(x, y - s / 2, x + s, y - s / 2);
+}
+
+const LIGHTS = [
+  [-56, -48], [-11, -56], [36, -48], [73, -42],
+  [-42, -115], [3, -129], [42, -118],
+  [-25, -174], [22, -179], [0, -207]
+];
+
+function drawTree(tr, t) {
+  const x = tr.x, y = tr.y;
+  ctx.fillStyle = 'rgba(0,0,0,.15)';
+  ell(x, y, 92, 20);
+  ctx.fill();
+  ctx.fillStyle = '#8a5a3b';
+  ctx.fillRect(x - 11, y - 39, 22, 36);
+  ctx.strokeStyle = INK;
+  ctx.lineWidth = 3;
+  ctx.strokeRect(x - 11, y - 39, 22, 36);
+  for (const [by, hw, h] of [[y - 31, 101, 115], [y - 98, 81, 98], [y - 157, 62, 87]]) {
+    ctx.beginPath();
+    ctx.moveTo(x - hw, by);
+    ctx.lineTo(x + hw, by);
+    ctx.lineTo(x, by - h);
+    ctx.closePath();
+    ctx.fillStyle = '#3f9a62';
+    ctx.fill();
+    ctx.strokeStyle = INK;
+    ctx.lineWidth = 3;
+    ctx.stroke();
+  }
+  const cols = ['#ff4d6d', '#ffd166', '#4cc9f0', '#ffffff'];
+  LIGHTS.forEach(([dx, dy], i) => {
+    const on = ((i + Math.floor(t / 400)) % 3) !== 0;
+    ctx.fillStyle = on ? cols[i % 4] : 'rgba(255,255,255,.25)';
+    circ(x + dx, y + dy, 5.5);
+    ctx.fill();
+  });
+  star(x, y - 246, 18, '#ffd166');
+  gift(x - 84, y + 3, 31, '#e8604c');
+  gift(x + 56, y + 8, 25, '#5aa9e6');
+}
+
+function drawTable(r) {
+  const topH = r.h - 30, cy = r.y + topH / 2;
+  ctx.fillStyle = 'rgba(0,0,0,.15)';
+  ell(r.x + r.w / 2, r.y + r.h + 3, r.w / 2 + 16, 16);
+  ctx.fill();
+  ctx.strokeStyle = INK;
+  ctx.lineWidth = 4;
+  line(r.x + 22, r.y + topH, r.x + 22, r.y + r.h);
+  line(r.x + r.w - 22, r.y + topH, r.x + r.w - 22, r.y + r.h);
+  ctx.lineWidth = 3;
+  ctx.fillStyle = '#fffaf3';
+  rr(r.x - 5, r.y, r.w + 10, topH, 10);
+  ctx.fill();
+  ctx.stroke();
+  ctx.fillStyle = '#e8604c';
+  rr(r.x - 5, r.y + topH - 8, r.w + 10, 22, 5);
+  ctx.fill();
+  ctx.stroke();
 
   const plate = (px, food) => {
-    ctx.fillStyle = '#fff'; ell(px, cy, 28, 18); ctx.fill(); ctx.lineWidth = 2.5; ctx.strokeStyle = INK; ctx.stroke();
+    ctx.fillStyle = '#fff';
+    ell(px, cy, 28, 18);
+    ctx.fill();
+    ctx.lineWidth = 2.5;
+    ctx.strokeStyle = INK;
+    ctx.stroke();
     food(px);
   };
-  plate(r.x + r.w*0.12, px => { ctx.fillStyle = '#ff9f1c'; for (const [dx,dy] of [[-8,-3],[7,-4],[0,5]]){ circ(px+dx, cy+dy, 7); ctx.fill(); } });
-  plate(r.x + r.w*0.30, px => { ctx.fillStyle = '#f6e7a1'; ell(px, cy, 18, 11); ctx.fill(); ctx.fillStyle = '#6ab04c'; for (const dx of [-7,0,7]){ circ(px+dx, cy-1, 2.5); ctx.fill(); } });
-  plate(r.x + r.w*0.68, px => { ctx.fillStyle = '#f4d58d'; ctx.fillRect(px-14, cy-7, 11, 11); ctx.fillRect(px+3, cy-6, 11, 11); ctx.fillStyle = '#e63946'; circ(px-8, cy-3, 3); ctx.fill(); circ(px+8, cy-2, 3); ctx.fill(); });
+  plate(r.x + r.w * 0.12, px => {
+    ctx.fillStyle = '#ff9f1c';
+    for (const [dx, dy] of [[-8, -3], [7, -4], [0, 5]]) {
+      circ(px + dx, cy + dy, 7);
+      ctx.fill();
+    }
+  });
+  plate(r.x + r.w * 0.30, px => {
+    ctx.fillStyle = '#f6e7a1';
+    ell(px, cy, 18, 11);
+    ctx.fill();
+    ctx.fillStyle = '#6ab04c';
+    for (const dx of [-7, 0, 7]) {
+      circ(px + dx, cy - 1, 2.5);
+      ctx.fill();
+    }
+  });
+  plate(r.x + r.w * 0.68, px => {
+    ctx.fillStyle = '#f4d58d';
+    ctx.fillRect(px - 14, cy - 7, 11, 11);
+    ctx.fillRect(px + 3, cy - 6, 11, 11);
+    ctx.fillStyle = '#e63946';
+    circ(px - 8, cy - 3, 3);
+    ctx.fill();
+    circ(px + 8, cy - 2, 3);
+    ctx.fill();
+  });
 
-  const cx = r.x + r.w*0.49;
-  ctx.fillStyle = '#ffafcc'; rr(cx-28, cy-22, 56, 30, 5); ctx.fill(); ctx.lineWidth = 2.5; ctx.stroke();
-  ctx.fillStyle = '#ffe5ec'; ell(cx, cy-22, 28, 7); ctx.fill(); ctx.stroke();
-  ctx.strokeStyle = '#e63946'; ctx.lineWidth = 3; line(cx, cy-25, cx, cy-42);
-  ctx.fillStyle = '#ffd166'; ell(cx, cy-47, 3.5, 5.5); ctx.fill();
+  const cx = r.x + r.w * 0.49;
+  ctx.fillStyle = '#ffafcc';
+  rr(cx - 28, cy - 22, 56, 30, 5);
+  ctx.fill();
+  ctx.lineWidth = 2.5;
+  ctx.stroke();
+  ctx.fillStyle = '#ffe5ec';
+  ell(cx, cy - 22, 28, 7);
+  ctx.fill();
+  ctx.stroke();
+  ctx.strokeStyle = '#e63946';
+  ctx.lineWidth = 3;
+  line(cx, cy - 25, cx, cy - 42);
+  ctx.fillStyle = '#ffd166';
+  ell(cx, cy - 47, 3.5, 5.5);
+  ctx.fill();
 
-  const bx = r.x + r.w*0.86;
-  ctx.fillStyle = '#1f5f3a'; ctx.strokeStyle = INK; ctx.lineWidth = 2.5;
-  rr(bx-10, cy-30, 20, 39, 5); ctx.fill(); ctx.stroke();
-  ctx.fillRect(bx-4, cy-47, 8, 18); ctx.strokeRect(bx-4, cy-47, 8, 18);
-  ctx.fillStyle = '#ffd166'; ctx.fillRect(bx-5, cy-50, 10, 8);
-  for (const gx of [r.x + r.w*0.77, r.x + r.w*0.95]){
-    ctx.beginPath(); ctx.moveTo(gx-5, cy-19); ctx.lineTo(gx+5, cy-19); ctx.lineTo(gx+3, cy-3); ctx.lineTo(gx-3, cy-3); ctx.closePath();
-    ctx.fillStyle = 'rgba(255,214,102,.9)'; ctx.fill(); ctx.lineWidth = 2; ctx.stroke();
-    line(gx, cy-3, gx, cy+5); line(gx-4, cy+5, gx+4, cy+5);
+  const bx = r.x + r.w * 0.86;
+  ctx.fillStyle = '#1f5f3a';
+  ctx.strokeStyle = INK;
+  ctx.lineWidth = 2.5;
+  rr(bx - 10, cy - 30, 20, 39, 5);
+  ctx.fill();
+  ctx.stroke();
+  ctx.fillRect(bx - 4, cy - 47, 8, 18);
+  ctx.strokeRect(bx - 4, cy - 47, 8, 18);
+  ctx.fillStyle = '#ffd166';
+  ctx.fillRect(bx - 5, cy - 50, 10, 8);
+  for (const gx of [r.x + r.w * 0.77, r.x + r.w * 0.95]) {
+    ctx.beginPath();
+    ctx.moveTo(gx - 5, cy - 19);
+    ctx.lineTo(gx + 5, cy - 19);
+    ctx.lineTo(gx + 3, cy - 3);
+    ctx.lineTo(gx - 3, cy - 3);
+    ctx.closePath();
+    ctx.fillStyle = 'rgba(255,214,102,.9)';
+    ctx.fill();
+    ctx.lineWidth = 2;
+    ctx.stroke();
+    line(gx, cy - 3, gx, cy + 5);
+    line(gx - 4, cy + 5, gx + 4, cy + 5);
   }
 }
 
@@ -766,3 +1088,6 @@ function frame(now){
   requestAnimationFrame(frame);
 }
 requestAnimationFrame(frame);
+
+// Наблюдатель на сервере входит сам, без окна с именем
+if (OBSERVER) join();

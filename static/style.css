@@ -27,6 +27,112 @@ canvas {
   color: #2ec4b6;
 }
 
+#recbar {
+  position: fixed;
+  top: 10px;
+  right: 10px;
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  user-select: none;
+}
+
+#recbar button {
+  border: 0;
+  border-radius: 10px;
+  padding: 8px 12px;
+  font-size: 13px;
+  background: #fff;
+  cursor: pointer;
+  box-shadow: 0 2px 0 rgba(0, 0, 0, 0.25);
+}
+
+#recbar button.on {
+  background: #d90429;
+  color: #fff;
+}
+
+#recInfo {
+  color: #fff;
+  background: rgba(0, 0, 0, 0.45);
+  border-radius: 10px;
+  padding: 6px 10px;
+  font-size: 13px;
+}
+
+#recInfo:empty {
+  display: none;
+}
+
+#recPanel {
+  position: fixed;
+  top: 52px;
+  right: 10px;
+  width: 340px;
+  max-height: 70vh;
+  overflow: auto;
+  background: #fff;
+  border-radius: 14px;
+  padding: 12px 14px;
+  box-shadow: 0 8px 30px rgba(0, 0, 0, 0.4);
+  z-index: 5;
+  font-size: 14px;
+}
+
+#recPanel[hidden] {
+  display: none;
+}
+
+#recPanel .rp-head {
+  display: flex;
+  justify-content: space-between;
+  align-items: center;
+  margin-bottom: 8px;
+}
+
+#recClose {
+  border: 0;
+  background: none;
+  font-size: 16px;
+  cursor: pointer;
+}
+
+#recList .day {
+  margin: 10px 0 4px;
+  font-size: 12px;
+  font-weight: 700;
+  color: #777;
+  text-transform: uppercase;
+}
+
+#recList .item {
+  display: flex;
+  justify-content: space-between;
+  align-items: center;
+  padding: 6px 0;
+  border-bottom: 1px solid #eee;
+}
+
+#recList .item a {
+  color: #fff;
+  background: #3f9a62;
+  text-decoration: none;
+  padding: 4px 10px;
+  border-radius: 8px;
+  font-size: 12px;
+}
+
+#recList .item small {
+  color: #888;
+}
+
+body.observer #hud,
+body.observer #recbar,
+body.observer #recPanel,
+body.observer #join {
+  display: none !important;
+}
+
 #join {
   position: fixed;
   inset: 0;
