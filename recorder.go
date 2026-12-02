@@ -2,33 +2,42 @@ package main
 
 import (
 	"encoding/json"
+	"errors"
+	"fmt"
 	"io"
 	"log"
 	"net/http"
 	"os"
 	"os/exec"
 	"path/filepath"
-	"sort"
 	"strings"
 	"sync"
 	"syscall"
 	"time"
 )
 
-const recMax = 5 * time.Minute
+const (
+	recMaxDuration  = 5 * time.Minute
+	recFlushTimeout = 20 * time.Second // сколько ждём последние куски от наблюдателя
+	recMaxChunk     = 16 << 20
+	recPrefix       = "party_"
+	recExt          = ".webm"
+)
 
 type Recording struct {
 	ID     string
 	Name   string
 	By     string
-	EndsAt int64
-	file   *os.File
-	cmd    *exec.Cmd
-	tmpDir string
-	timer  *time.Timer
-	fmu    sync.Mutex
-	closed bool
-	done   chan struct{} // закрывается, когда наблюдатель досла�л все куски
+	EndsAt int64 // unix ms
+
+	cmd      *exec.Cmd
+	tmpDir   string
+	timer    *time.Timer
+	done     chan struct{} // закрывается, когда наблюдатель дослал все куски
+	doneOnce sync.Once
+
+	fmu  sync.Mutex
+	file *os.File // nil после закрытия
 }
 
 type recStatusMsg struct {
@@ -39,116 +48,101 @@ type recStatusMsg struct {
 	EndsAt int64  `json:"endsAt"`
 }
 
-// вызывать под g.mu
-func (g *Game) recStatus() []byte {
-	m := recStatusMsg{Type: "rec_status"}
-	if g.rec != nil {
-		m.Active = true
-		m.By = g.rec.By
-		m.ID = g.rec.ID
-		m.EndsAt = g.rec.EndsAt
-	}
-	b, _ := json.Marshal(m)
-	return b
+type recItem struct {
+	Name string `json:"name"`
+	Size int64  `json:"size"`
+	Time int64  `json:"time"`
 }
 
-// вызывать под g.mu
-func (g *Game) humans() int {
-	n := 0
-	for c := range g.clients {
-		if c.player != nil {
-			n++
-		}
+func isRecName(n string) bool {
+	return strings.HasPrefix(n, recPrefix) && strings.HasSuffix(n, recExt) && filepath.Base(n) == n
+}
+
+// Вызывать под g.mu.
+func (g *Game) recStatus() []byte {
+	m := recStatusMsg{Type: "rec_status"}
+	if r := g.rec; r != nil {
+		m.Active, m.By, m.ID, m.EndsAt = true, r.By, r.ID, r.EndsAt
 	}
-	return n
+	return mustJSON(m)
 }
 
 func findChrome() string {
 	if p := os.Getenv("CHROME_PATH"); p != "" {
 		return p
 	}
-	for _, n := range []string{"chromium", "chromium-browser", "google-chrome", "google-chrome-stable", "chrome"} {
-		if p, err := exec.LookPath(n); err == nil {
-			return p
-		}
-	}
-	for _, p := range []string{
-		`C:\Program Files\Google\Chrome\Application\chrome.exe`,
-		`C:\Program Files (x86)\Google\Chrome\Application\chrome.exe`,
-		`/Applications/Google Chrome.app/Contents/MacOS/Google Chrome`,
+	for _, n := range []string{
+		"chromium", "chromium-browser", "google-chrome", "google-chrome-stable",
+		"/Applications/Google Chrome.app/Contents/MacOS/Google Chrome",
 	} {
-		if _, err := os.Stat(p); err == nil {
+		if p, err := exec.LookPath(n); err == nil {
 			return p
 		}
 	}
 	return ""
 }
 
-func (c *Client) sendError(text string) {
-	b, _ := json.Marshal(map[string]string{"type": "rec_error", "text": text})
-	select {
-	case c.send <- b:
-	default:
-	}
-}
-
-// вызывать под g.mu
-func (g *Game) startRecording(c *Client) {
-	if g.rec != nil || c.player == nil {
-		return
-	}
+// launchRecording создаёт файл и запускает headless-браузер-наблюдатель.
+func launchRecording(id, by string) (*Recording, error) {
 	bin := findChrome()
 	if bin == "" {
-		c.sendError("На сервере не найден Chromium/Chrome. Установите его или задайте CHROME_PATH.")
-		return
+		return nil, errors.New("на сервере не найден Chromium/Chrome — установите его или задайте CHROME_PATH")
 	}
-	if err := os.MkdirAll(MediaDir, 0o755); err != nil {
-		c.sendError("Не удалось создать папку mediastorage: " + err.Error())
-		return
-	}
-	id := time.Now().Format("20060102_150405")
-	name := "party_" + id + ".webm"
-	f, err := os.Create(filepath.Join(MediaDir, name))
+	tmp, err := os.MkdirTemp("", "party-rec-")
 	if err != nil {
-		c.sendError("Не удалось создать файл записи: " + err.Error())
-		return
+		return nil, fmt.Errorf("не удалось создать временную папку: %w", err)
 	}
-	tmp, _ := os.MkdirTemp("", "party-rec-")
-	url := "http://127.0.0.1:" + serverPort + "/?observer=1&rec=" + id
+	name := recPrefix + id + recExt
+	f, err := os.Create(filepath.Join(mediaDir, name))
+	if err != nil {
+		os.RemoveAll(tmp)
+		return nil, fmt.Errorf("не удалось создать файл записи: %w", err)
+	}
 	cmd := exec.Command(bin,
-		"--headless=new", "--no-sandbox", "--disable-gpu",
+		"--headless=new", "--no-sandbox", "--disable-gpu", "--disable-dev-shm-usage",
 		"--autoplay-policy=no-user-gesture-required",
 		"--window-size=1600,1000", "--hide-scrollbars",
-		"--user-data-dir="+tmp, url)
-	cmd.SysProcAttr = &syscall.SysProcAttr{Setpgid: true}
+		"--user-data-dir="+tmp,
+		"http://127.0.0.1:"+serverPort+"/?observer=1&rec="+id)
+	cmd.SysProcAttr = &syscall.SysProcAttr{Setpgid: true} // чтобы убить Chromium вместе с дочерними
 	if err := cmd.Start(); err != nil {
 		f.Close()
 		os.Remove(f.Name())
 		os.RemoveAll(tmp)
-		c.sendError("Не удалось запустить браузер записи: " + err.Error())
+		return nil, fmt.Errorf("не удалось запустить браузер записи: %w", err)
+	}
+	return &Recording{
+		ID: id, Name: name, By: by,
+		EndsAt: time.Now().Add(recMaxDuration).UnixMilli(),
+		cmd:    cmd, tmpDir: tmp, file: f,
+		done: make(chan struct{}),
+	}, nil
+}
+
+// Вызывать под g.mu; c.player не nil.
+func (g *Game) startRecording(c *Client) {
+	id := time.Now().Format("20060102_150405")
+	if g.rec != nil || g.recs[id] != nil {
 		return
 	}
-
-	rec := &Recording{
-		ID: id, Name: name, By: c.player.Name,
-		EndsAt: time.Now().Add(recMax).UnixMilli(),
-		file:   f, cmd: cmd, tmpDir: tmp,
-		done: make(chan struct{}),
+	rec, err := launchRecording(id, c.player.Name)
+	if err != nil {
+		c.push(mustJSON(map[string]string{"type": "rec_error", "text": err.Error()}))
+		return
 	}
-	g.rec = rec
-	g.recs[id] = rec
-	rec.timer = time.AfterFunc(recMax, func() {
+	g.rec, g.recs[id] = rec, rec
+	rec.timer = time.AfterFunc(recMaxDuration, func() {
 		g.mu.Lock()
+		defer g.mu.Unlock()
 		if g.rec == rec {
 			g.finishRecording()
 		}
-		g.mu.Unlock()
 	})
 	g.broadcast(g.recStatus())
-	log.Printf("Запись началась: %s (запустил %s)", name, c.player.Name)
+	log.Printf("Запись началась: %s (запустил %s)", rec.Name, rec.By)
 }
 
-// вызывать под g.mu
+// Вызывать под g.mu. Наблюдатель получит active=false и дошлёт последние куски.
 func (g *Game) finishRecording() {
 	rec := g.rec
 	if rec == nil {
@@ -156,125 +150,114 @@ func (g *Game) finishRecording() {
 	}
 	g.rec = nil
 	rec.timer.Stop()
-	g.broadcast(g.recStatus()) // наблюдатель получит active=false и дослёт последние куски
+	g.broadcast(g.recStatus())
+	go g.finalize(rec)
+}
 
-	go func() {
-		select {
-		case <-rec.done: // наблюдатель сообщил, что всё отправил
-		case <-time.After(20 * time.Second):
-			log.Printf("Запись %s: наблюдатель не ответил, закрываем по таймауту", rec.Name)
-		}
-		if rec.cmd.Process != nil {
-			syscall.Kill(-rec.cmd.Process.Pid, syscall.SIGKILL)
-		}
-		rec.cmd.Wait()
+func (g *Game) finalize(rec *Recording) {
+	select {
+	case <-rec.done:
+	case <-time.After(recFlushTimeout):
+		log.Printf("Запись %s: наблюдатель не ответил, закрываем по таймауту", rec.Name)
+	}
+	syscall.Kill(-rec.cmd.Process.Pid, syscall.SIGKILL)
+	rec.cmd.Wait()
+	os.RemoveAll(rec.tmpDir)
 
-		rec.fmu.Lock()
-		rec.closed = true
-		size := int64(0)
-		if st, err := rec.file.Stat(); err == nil {
-			size = st.Size()
-		}
-		rec.file.Close()
-		rec.fmu.Unlock()
+	rec.fmu.Lock()
+	var size int64
+	if st, err := rec.file.Stat(); err == nil {
+		size = st.Size()
+	}
+	rec.file.Close()
+	rec.file = nil
+	rec.fmu.Unlock()
 
-		if size == 0 {
-			log.Printf("Запись %s пустая, удаляем", rec.Name)
-			os.Remove(filepath.Join(MediaDir, rec.Name))
-		}
-		os.RemoveAll(rec.tmpDir)
-		g.mu.Lock()
-		delete(g.recs, rec.ID)
-		g.mu.Unlock()
-		log.Printf("Запись завершена: %s (%d байт)", rec.Name, size)
-	}()
+	if size == 0 {
+		os.Remove(filepath.Join(mediaDir, rec.Name))
+	}
+	g.mu.Lock()
+	delete(g.recs, rec.ID)
+	g.mu.Unlock()
+	log.Printf("Запись завершена: %s (%d байт)", rec.Name, size)
 }
 
 // ---------- HTTP ----------
 
-func (g *Game) handleRecChunk(w http.ResponseWriter, r *http.Request) {
-	if r.Method != http.MethodPost || !isLoopback(r) {
+// observerRec — запись по ?id=, доступ только с самого сервера.
+func (g *Game) observerRec(w http.ResponseWriter, r *http.Request) *Recording {
+	if !isLoopback(r) {
 		http.Error(w, "forbidden", http.StatusForbidden)
-		return
+		return nil
 	}
 	g.mu.Lock()
 	rec := g.recs[r.URL.Query().Get("id")]
 	g.mu.Unlock()
 	if rec == nil {
 		http.Error(w, "no recording", http.StatusNotFound)
+	}
+	return rec
+}
+
+func (g *Game) handleRecChunk(w http.ResponseWriter, r *http.Request) {
+	rec := g.observerRec(w, r)
+	if rec == nil {
 		return
 	}
-	data, err := io.ReadAll(http.MaxBytesReader(w, r.Body, 16<<20))
+	data, err := io.ReadAll(http.MaxBytesReader(w, r.Body, recMaxChunk))
 	if err != nil {
 		http.Error(w, "bad body", http.StatusBadRequest)
 		return
 	}
 	rec.fmu.Lock()
-	if !rec.closed {
+	if rec.file != nil {
 		rec.file.Write(data)
 	}
 	rec.fmu.Unlock()
 	w.WriteHeader(http.StatusNoContent)
 }
 
-// Наблюдатель сообщает, что все куски отправлены
 func (g *Game) handleRecDone(w http.ResponseWriter, r *http.Request) {
-	if r.Method != http.MethodPost || !isLoopback(r) {
-		http.Error(w, "forbidden", http.StatusForbidden)
-		return
+	if rec := g.observerRec(w, r); rec != nil {
+		rec.doneOnce.Do(func() { close(rec.done) })
+		w.WriteHeader(http.StatusNoContent)
 	}
-	g.mu.Lock()
-	rec := g.recs[r.URL.Query().Get("id")]
-	g.mu.Unlock()
-	if rec != nil {
-		select {
-		case <-rec.done:
-		default:
-			close(rec.done)
-		}
-	}
-	w.WriteHeader(http.StatusNoContent)
-}
-
-type recItem struct {
-	Name string `json:"name"`
-	Size int64  `json:"size"`
-	Time int64  `json:"time"`
 }
 
 func (g *Game) handleRecList(w http.ResponseWriter, r *http.Request) {
 	g.mu.Lock()
-	active := map[string]bool{}
+	active := make(map[string]bool, len(g.recs))
 	for _, rec := range g.recs {
 		active[rec.Name] = true
 	}
 	g.mu.Unlock()
 
-	items := []recItem{}
-	entries, _ := os.ReadDir(MediaDir)
-	for _, e := range entries {
-		n := e.Name()
-		if e.IsDir() || !strings.HasPrefix(n, "party_") || !strings.HasSuffix(n, ".webm") || active[n] {
-			continue
-		}
-		info, err := e.Info()
-		if err != nil || info.Size() == 0 {
-			continue
-		}
-		items = append(items, recItem{Name: n, Size: info.Size(), Time: info.ModTime().UnixMilli()})
+	entries, err := os.ReadDir(mediaDir)
+	if err != nil {
+		http.Error(w, err.Error(), http.StatusInternalServerError)
+		return
 	}
-	sort.Slice(items, func(i, j int) bool { return items[i].Time > items[j].Time })
+	// ReadDir сортирует по имени, а в имени — время начала: идём с конца, новые сверху
+	items := []recItem{}
+	for i := len(entries) - 1; i >= 0; i-- {
+		e := entries[i]
+		if e.IsDir() || !isRecName(e.Name()) || active[e.Name()] {
+			continue
+		}
+		if info, err := e.Info(); err == nil && info.Size() > 0 {
+			items = append(items, recItem{Name: e.Name(), Size: info.Size(), Time: info.ModTime().UnixMilli()})
+		}
+	}
 	w.Header().Set("Content-Type", "application/json")
 	json.NewEncoder(w).Encode(items)
 }
 
-func (g *Game) handleRecDownload(w http.ResponseWriter, r *http.Request) {
+func handleRecDownload(w http.ResponseWriter, r *http.Request) {
 	name := r.URL.Query().Get("name")
-	if name == "" || filepath.Base(name) != name || !strings.HasPrefix(name, "party_") || !strings.HasSuffix(name, ".webm") {
+	if !isRecName(name) {
 		http.Error(w, "bad name", http.StatusBadRequest)
 		return
 	}
-	w.Header().Set("Content-Type", "video/webm")
 	w.Header().Set("Content-Disposition", `attachment; filename="`+name+`"`)
-	http.ServeFile(w, r, filepath.Join(MediaDir, name))
+	http.ServeFile(w, r, filepath.Join(mediaDir, name)) // Content-Type определится по .webm
 }
